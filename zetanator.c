@@ -47,6 +47,9 @@
 #ifndef EXTENDED_PHASE_HEIGHT
 #define EXTENDED_PHASE_HEIGHT 1.0e8
 #endif
+#ifndef GRAM_SIGN_GUARD
+#define GRAM_SIGN_GUARD 1.0e-4
+#endif
 #ifndef SLOPE_PHASE_HEIGHT
 #define SLOPE_PHASE_HEIGHT 4.0e7
 #endif
@@ -627,12 +630,24 @@ static double gram_point(int64_t index, double guess, double *derivative) {
     return t;
 }
 
+static double gram_value(double point, int64_t index) {
+    const double value = hardy_z_with_angle(point, (double)index * PI);
+    /* Do not make a block boundary from a sign that accurate subdivision reverses. */
+    if (point >= EXTENDED_PHASE_HEIGHT && fabs(value) < GRAM_SIGN_GUARD) {
+        const double accurate = hardy_z_accurate(point);
+        if ((value < 0.0 && accurate >= 0.0) || (value > 0.0 && accurate <= 0.0)) {
+            return 0.0;
+        }
+    }
+    return value;
+}
+
 #if !defined(_WIN32)
 static void evaluate_gram_work(void *argument, size_t begin, size_t end) {
     GramSample *samples = argument;
     for (size_t n = begin; n < end; ++n) {
         GramSample *sample = &samples[n];
-        sample->value = hardy_z_with_angle(sample->point, (double)sample->index * PI);
+        sample->value = gram_value(sample->point, sample->index);
     }
 }
 #endif
@@ -646,7 +661,7 @@ static void evaluate_gram_batch(GramSample *samples, size_t count) {
     }
 #endif
     for (size_t n = 0; n < count; ++n) {
-        samples[n].value = hardy_z_with_angle(samples[n].point, (double)samples[n].index * PI);
+        samples[n].value = gram_value(samples[n].point, samples[n].index);
     }
 }
 
@@ -725,11 +740,11 @@ static double refine_root_with_mode(double left, double right, double left_z, do
 
 static double refine_root(double left, double right, double left_z, double right_z) {
     double slope;
-    const double root = refine_root_with_mode(left, right, left_z, right_z, 0, &slope);
-    (void)slope;
-    if (root >= EXTENDED_PHASE_HEIGHT && right - left < 0.08) {
+    if (left >= EXTENDED_PHASE_HEIGHT && right - left < 0.08) {
         return refine_root_with_mode(left, right, left_z, right_z, 1, &slope);
     }
+    const double root = refine_root_with_mode(left, right, left_z, right_z, 0, &slope);
+    (void)slope;
     const double scaled = root * 1.0e6;
     const double rounding_distance = fabs((scaled - floor(scaled)) - 0.5);
     if (root >= PRECISE_PHASE_HEIGHT && (root >= SLOPE_PHASE_HEIGHT || rounding_distance < PRECISE_ROUNDING_GUARD)) {
@@ -842,7 +857,34 @@ static void queue_root(RootPipeline *pipeline, double lo, double hi, double zlo,
     }
 }
 
-static size_t find_brackets(double left, double right, double left_z, double right_z, size_t required, Bracket **brackets, size_t *capacity) {
+typedef struct {
+    double left;
+    double right;
+    double *values;
+    size_t pieces;
+} AccurateBracketPass;
+
+static void evaluate_accurate_bracket_work(void *argument, size_t begin, size_t end) {
+    AccurateBracketPass *pass = argument;
+    for (size_t piece = begin; piece < end; ++piece) {
+        const double t = pass->left + (pass->right - pass->left) * (double)piece / (double)pass->pieces;
+        pass->values[piece] = hardy_z_accurate(t);
+    }
+}
+
+static void evaluate_accurate_bracket_pass(AccurateBracketPass *pass) {
+#if !defined(_WIN32)
+    if (pass->pieces >= 4 && logical_processors > 1) {
+        start_worker_pool(evaluate_accurate_bracket_work, pass, pass->pieces + 1, 1);
+        wait_worker_pool();
+        return;
+    }
+#endif
+    evaluate_accurate_bracket_work(pass, 0, pass->pieces + 1);
+}
+
+static size_t find_brackets(double left, double right, double left_z, double right_z, size_t required, int *confirmed, Bracket **brackets, size_t *capacity) {
+    *confirmed = 0;
     if (required == 0) {
         return 0;
     }
@@ -858,7 +900,12 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             pieces = 4;
         }
     }
+    /* A matching grid can still hide an even pair, so confirm it twice finer. */
+    size_t qualifying_found = SIZE_MAX;
+    size_t consecutive_matches = 0;
     for (size_t pass = 0; pass < BRACKET_REFINEMENT_PASSES; ++pass) {
+        const double cell_width = (right - left) / (double)pieces;
+        const int accurate = right >= EXTENDED_PHASE_HEIGHT && cell_width < 0.08;
         if (*capacity < pieces) {
             Bracket *new_brackets = realloc(*brackets, pieces * sizeof(**brackets));
             if (!new_brackets) {
@@ -867,12 +914,21 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             *brackets = new_brackets;
             *capacity = pieces;
         }
+        double *accurate_values = NULL;
+        if (accurate) {
+            accurate_values = malloc((pieces + 1) * sizeof(*accurate_values));
+            if (!accurate_values) {
+                die("not enough memory");
+            }
+            AccurateBracketPass accurate_pass = {left, right, accurate_values, pieces};
+            evaluate_accurate_bracket_pass(&accurate_pass);
+        }
         size_t found = 0;
         double previous_t = left;
-        double previous_z = left_z;
+        double previous_z = accurate ? accurate_values[0] : left_z;
         for (size_t piece = 1; piece <= pieces; ++piece) {
             const double t = left + (right - left) * (double)piece / (double)pieces;
-            const double z = piece == pieces ? right_z : hardy_z(t);
+            const double z = accurate ? accurate_values[piece] : (piece == pieces ? right_z : hardy_z(t));
             if ((previous_z < 0.0 && z > 0.0) || (previous_z > 0.0 && z < 0.0)) {
                 (*brackets)[found].lo = previous_t;
                 (*brackets)[found].hi = t;
@@ -883,8 +939,21 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             previous_t = t;
             previous_z = z;
         }
+        free(accurate_values);
         if (found >= required) {
-            return found;
+            if (found == qualifying_found) {
+                ++consecutive_matches;
+            } else {
+                qualifying_found = found;
+                consecutive_matches = 1;
+            }
+            if (consecutive_matches == 3) {
+                *confirmed = 1;
+                return found;
+            }
+        } else {
+            qualifying_found = SIZE_MAX;
+            consecutive_matches = 0;
         }
         if (pass + 1 == BRACKET_REFINEMENT_PASSES) {
             return found;
@@ -1032,7 +1101,7 @@ static GramSample gram_sample_at(int64_t index) {
     double derivative;
     GramSample sample;
     sample.point = gram_point(index, rough, &derivative);
-    sample.value = hardy_z_with_angle(sample.point, (double)index * PI);
+    sample.value = gram_value(sample.point, index);
     sample.index = index;
     return sample;
 }
@@ -1046,9 +1115,10 @@ static int gram_block_has_expected_zeros(const GramSample *left, const GramSampl
     const size_t expected = (size_t)(right->index - left->index);
     Bracket *brackets = NULL;
     size_t capacity = 0;
-    const size_t found = find_brackets(left->point, right->point, left->value, right->value, expected, &brackets, &capacity);
+    int confirmed;
+    const size_t found = find_brackets(left->point, right->point, left->value, right->value, expected, &confirmed, &brackets, &capacity);
     free(brackets);
-    return found >= expected;
+    return confirmed && found == expected;
 }
 
 static size_t sure_block_count(int64_t index) {
@@ -1197,7 +1267,6 @@ int main(int argc, char **argv) {
         (void)theta_and_derivative(block_left, &previous_derivative);
     }
     double previous_gram = block_left;
-    size_t rosser_surplus = 0;
     while (anchor_count + root_pipeline.submitted < end) {
         uint64_t remaining = end - anchor_count - root_pipeline.submitted;
         const size_t gram_count = remaining < gram_capacity ? (size_t)remaining : gram_capacity;
@@ -1226,36 +1295,26 @@ int main(int argc, char **argv) {
             }
             const size_t expected = (size_t)(current_index - block_left_index);
             const size_t forced_target = forced_scan_target(block_left_index, current_index);
-            if (expected == 1 && rosser_surplus == 0 && forced_target == 0) {
+            if (expected == 1 && forced_target == 0) {
                 queue_root(&root_pipeline, block_left, gram, block_left_z, gram_z);
                 block_left = gram;
                 block_left_z = gram_z;
                 block_left_index = current_index;
                 continue;
             }
-            const size_t adjusted_expected = expected > rosser_surplus ? expected - rosser_surplus : 0;
-            const size_t search_target = forced_target != 0 ? forced_target : adjusted_expected;
-            const size_t requested_brackets = search_target != 0 ? search_target : 1;
-            const size_t found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &brackets, &bracket_capacity);
+            const size_t requested_brackets = forced_target != 0 ? forced_target : expected;
+            int confirmed;
+            const size_t found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &confirmed, &brackets, &bracket_capacity);
             if (forced_target != 0 && found < forced_target) {
                 fprintf(stderr, "WARNING: known excess range not fully separated: " "left=%" PRId64 " right=%" PRId64 " found=%zu\n", block_left_index, current_index, found);
                 continue;
             }
-            if (found != search_target) {
+            if (!confirmed || found != expected) {
                 fprintf(stderr, "Gram anomaly: left=%" PRId64 " right=%" PRId64 " span=%zu found=%zu\n", block_left_index, current_index, expected, found);
                 continue;
             }
             for (size_t n = 0; n < found && anchor_count + root_pipeline.submitted < end; ++n) {
                 queue_root(&root_pipeline, brackets[n].lo, brackets[n].hi, brackets[n].zlo, brackets[n].zhi);
-            }
-            if (found >= expected) {
-                rosser_surplus += found - expected;
-            } else {
-                const size_t consumed = expected - found;
-                if (consumed > rosser_surplus) {
-                    die("Rosser-exception accounting underflow");
-                }
-                rosser_surplus -= consumed;
             }
             block_left = gram;
             block_left_z = gram_z;
