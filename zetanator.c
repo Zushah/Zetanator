@@ -34,6 +34,13 @@
 #define MAX_WORKERS 32
 #endif
 #define BRACKET_REFINEMENT_PASSES 10
+#define DEEP_BRACKET_REFINEMENT_PASSES 40
+#ifndef DEEP_BRACKET_MIN_CELL
+#define DEEP_BRACKET_MIN_CELL 1.0e-6
+#endif
+#ifndef MAX_GRAM_BLOCK_SPAN
+#define MAX_GRAM_BLOCK_SPAN 256
+#endif
 #define ROSSER_TABLE_LIMIT INT64_C(500000000)
 #ifndef FAST_COS_LIMIT
 #define FAST_COS_LIMIT 1.0e300
@@ -59,6 +66,7 @@ typedef struct {
     double hi;
     double zlo;
     double zhi;
+    int accurate;
 } Bracket;
 
 typedef struct {
@@ -738,9 +746,9 @@ static double refine_root_with_mode(double left, double right, double left_z, do
     return b;
 }
 
-static double refine_root(double left, double right, double left_z, double right_z) {
+static double refine_root(double left, double right, double left_z, double right_z, int accurate) {
     double slope;
-    if (left >= EXTENDED_PHASE_HEIGHT && right - left < 0.08) {
+    if (accurate || (left >= EXTENDED_PHASE_HEIGHT && right - left < 0.08)) {
         return refine_root_with_mode(left, right, left_z, right_z, 1, &slope);
     }
     const double root = refine_root_with_mode(left, right, left_z, right_z, 0, &slope);
@@ -764,7 +772,7 @@ static void refine_root_work(void *argument, size_t begin, size_t end) {
     RootBatch *batch = argument;
     for (size_t n = begin; n < end; ++n) {
         const Bracket *bracket = &batch->brackets[n];
-        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi);
+        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi, bracket->accurate);
         if (!(root >= bracket->lo && root <= bracket->hi) || !isfinite(root)) {
             die("root refinement escaped its bracket");
         }
@@ -786,7 +794,7 @@ static void refine_root_batch(RootBatch *batch, size_t reserved_processors) {
 #endif
     for (size_t n = 0; n < batch->count; ++n) {
         const Bracket *bracket = &batch->brackets[n];
-        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi);
+        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi, bracket->accurate);
         if (!(root >= bracket->lo && root <= bracket->hi) || !isfinite(root)) {
             die("root refinement escaped its bracket");
         }
@@ -844,13 +852,14 @@ static void finish_root_pipeline(RootPipeline *pipeline) {
     }
 }
 
-static void queue_root(RootPipeline *pipeline, double lo, double hi, double zlo, double zhi) {
+static void queue_root(RootPipeline *pipeline, double lo, double hi, double zlo, double zhi, int accurate) {
     RootBatch *batch = &pipeline->batches[pipeline->active];
     Bracket *root = &batch->brackets[batch->count++];
     root->lo = lo;
     root->hi = hi;
     root->zlo = zlo;
     root->zhi = zhi;
+    root->accurate = accurate;
     ++pipeline->submitted;
     if (batch->count == pipeline->capacity) {
         dispatch_root_batch(pipeline);
@@ -883,7 +892,7 @@ static void evaluate_accurate_bracket_pass(AccurateBracketPass *pass) {
     evaluate_accurate_bracket_work(pass, 0, pass->pieces + 1);
 }
 
-static size_t find_brackets(double left, double right, double left_z, double right_z, size_t required, int *confirmed, Bracket **brackets, size_t *capacity) {
+static size_t find_brackets(double left, double right, double left_z, double right_z, size_t required, int *confirmed, Bracket **brackets, size_t *capacity, size_t max_passes, double min_cell_width) {
     *confirmed = 0;
     if (required == 0) {
         return 0;
@@ -903,7 +912,7 @@ static size_t find_brackets(double left, double right, double left_z, double rig
     /* A matching grid can still hide an even pair, so confirm it twice finer. */
     size_t qualifying_found = SIZE_MAX;
     size_t consecutive_matches = 0;
-    for (size_t pass = 0; pass < BRACKET_REFINEMENT_PASSES; ++pass) {
+    for (size_t pass = 0; pass < max_passes; ++pass) {
         const double cell_width = (right - left) / (double)pieces;
         const int accurate = right >= EXTENDED_PHASE_HEIGHT && cell_width < 0.08;
         if (*capacity < pieces) {
@@ -955,7 +964,7 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             qualifying_found = SIZE_MAX;
             consecutive_matches = 0;
         }
-        if (pass + 1 == BRACKET_REFINEMENT_PASSES) {
+        if (pass + 1 == max_passes || cell_width <= min_cell_width) {
             return found;
         }
         if (pieces > SIZE_MAX / 2) {
@@ -1116,7 +1125,7 @@ static int gram_block_has_expected_zeros(const GramSample *left, const GramSampl
     Bracket *brackets = NULL;
     size_t capacity = 0;
     int confirmed;
-    const size_t found = find_brackets(left->point, right->point, left->value, right->value, expected, &confirmed, &brackets, &capacity);
+    const size_t found = find_brackets(left->point, right->point, left->value, right->value, expected, &confirmed, &brackets, &capacity, BRACKET_REFINEMENT_PASSES, 0.0);
     free(brackets);
     return confirmed && found == expected;
 }
@@ -1251,7 +1260,7 @@ int main(int argc, char **argv) {
         block_left_z = hardy_z_with_angle(block_left, 0.0);
         const double first_left_z = hardy_z(10.0);
         if ((first_left_z < 0.0 && block_left_z > 0.0) || (first_left_z > 0.0 && block_left_z < 0.0)) {
-            queue_root(&root_pipeline, 10.0, block_left, first_left_z, block_left_z);
+            queue_root(&root_pipeline, 10.0, block_left, first_left_z, block_left_z, 0);
         }
         block_left_index = 0;
         gram_index = 1;
@@ -1296,15 +1305,27 @@ int main(int argc, char **argv) {
             const size_t expected = (size_t)(current_index - block_left_index);
             const size_t forced_target = forced_scan_target(block_left_index, current_index);
             if (expected == 1 && forced_target == 0) {
-                queue_root(&root_pipeline, block_left, gram, block_left_z, gram_z);
+                queue_root(&root_pipeline, block_left, gram, block_left_z, gram_z, 0);
                 block_left = gram;
                 block_left_z = gram_z;
                 block_left_index = current_index;
                 continue;
             }
+            if (expected > MAX_GRAM_BLOCK_SPAN) {
+                fprintf(stderr, "zetanate: could not resolve the Gram block starting at Gram index %" PRId64 "\n", block_left_index);
+                die("unresolved Gram block");
+            }
             const size_t requested_brackets = forced_target != 0 ? forced_target : expected;
             int confirmed;
-            const size_t found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &confirmed, &brackets, &bracket_capacity);
+            size_t found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &confirmed, &brackets, &bracket_capacity, BRACKET_REFINEMENT_PASSES, 0.0);
+            int deep_refined = 0;
+            if (!confirmed && found >= requested_brackets) {
+                /* The grid reached the required count but not on three consecutive passes, as happens for a very close
+                   pair of zeros. Extending the block would not make its grid finer, so refine this same block further. */
+                found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &confirmed, &brackets, &bracket_capacity, DEEP_BRACKET_REFINEMENT_PASSES, DEEP_BRACKET_MIN_CELL);
+                /* Roots of such a pair sit where Z is nearly flat, so refine them in extended precision. */
+                deep_refined = 1;
+            }
             if (forced_target != 0 && found < forced_target) {
                 fprintf(stderr, "WARNING: known excess range not fully separated: " "left=%" PRId64 " right=%" PRId64 " found=%zu\n", block_left_index, current_index, found);
                 continue;
@@ -1314,7 +1335,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             for (size_t n = 0; n < found && anchor_count + root_pipeline.submitted < end; ++n) {
-                queue_root(&root_pipeline, brackets[n].lo, brackets[n].hi, brackets[n].zlo, brackets[n].zhi);
+                queue_root(&root_pipeline, brackets[n].lo, brackets[n].hi, brackets[n].zlo, brackets[n].zhi, deep_refined);
             }
             block_left = gram;
             block_left_z = gram_z;
