@@ -38,8 +38,27 @@
 #ifndef DEEP_BRACKET_MIN_CELL
 #define DEEP_BRACKET_MIN_CELL 1.0e-6
 #endif
+#ifndef ACCURATE_POOL_PIECES
+#define ACCURATE_POOL_PIECES 64
+#endif
+#ifndef WORKER_ACCURATE_PIECES
+#define WORKER_ACCURATE_PIECES 256
+#endif
 #ifndef MAX_GRAM_BLOCK_SPAN
 #define MAX_GRAM_BLOCK_SPAN 256
+#endif
+#ifndef GRAM_LOOKBACK_BLOCKS
+#define GRAM_LOOKBACK_BLOCKS 4
+#endif
+#define GRAM_BOUNDARY_SLOTS 8
+#if GRAM_LOOKBACK_BLOCKS < 1 || GRAM_LOOKBACK_BLOCKS >= GRAM_BOUNDARY_SLOTS
+#error "GRAM_LOOKBACK_BLOCKS must be from 1 to GRAM_BOUNDARY_SLOTS - 1"
+#endif
+#ifndef GRAM_LOOKAHEAD
+#define GRAM_LOOKAHEAD 16
+#endif
+#if GRAM_LOOKAHEAD < 1
+#error "GRAM_LOOKAHEAD must be at least 1"
 #endif
 #define ROSSER_TABLE_LIMIT INT64_C(500000000)
 #ifndef FAST_COS_LIMIT
@@ -57,6 +76,9 @@
 #ifndef GRAM_SIGN_GUARD
 #define GRAM_SIGN_GUARD 1.0e-4
 #endif
+#ifndef ACCURATE_SIGN_GUARD
+#define ACCURATE_SIGN_GUARD 1.0e-2
+#endif
 #ifndef SLOPE_PHASE_HEIGHT
 #define SLOPE_PHASE_HEIGHT 4.0e7
 #endif
@@ -67,12 +89,14 @@ typedef struct {
     double zlo;
     double zhi;
     int accurate;
+    int accurate_values;
 } Bracket;
 
 typedef struct {
     Bracket *brackets;
     double *roots;
     size_t count;
+    size_t allocated;
 } RootBatch;
 
 typedef struct {
@@ -84,6 +108,8 @@ typedef struct {
     uint64_t next_root_index;
     uint64_t first_output_index;
     uint64_t last_output_index;
+    uint64_t released;
+    uint64_t dispatch_at;
 #if !defined(_WIN32)
     size_t running;
     int has_running;
@@ -101,7 +127,9 @@ static void die(const char *message);
 static double *log_terms;
 static double *log_term_tails;
 static double *inv_sqrt_terms;
+static double *accurate_log_tails;
 static size_t terms_length;
+static size_t accurate_log_tails_length;
 static int terms_locked;
 #if !defined(_WIN32)
 static size_t logical_processors = 1;
@@ -309,6 +337,7 @@ static const double correction_coefficients[9][12] = {
 
 static void die(const char *message) {
     fprintf(stderr, "zetanate: %s\n", message);
+    free(accurate_log_tails);
     free(inv_sqrt_terms);
     free(log_term_tails);
     free(log_terms);
@@ -451,7 +480,7 @@ static double fast_cos(double x) {
     return sign * (1.0 + squared * polynomial);
 }
 
-static double fast_cos_split(double high, double low) {
+static inline double fast_cos_split(double high, double low) {
     const double multiple = nearbyint(high * 0.15915494309189533577);
     double reduced = fma(-multiple, 6.283185307179586232, high);
     reduced = fma(-multiple, 2.4492935982947064e-16, reduced);
@@ -590,35 +619,233 @@ static double hardy_z_precise(double t, double *derivative) {
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-fast-math")))
+#define EXACT_ARITHMETIC __attribute__((optimize("no-fast-math")))
+#else
+#define EXACT_ARITHMETIC
 #endif
-static double hardy_z_accurate(double t) {
-    const long double extended_t = (long double)t;
-    const long double inverse = 1.0L / extended_t;
-    const long double inverse2 = inverse * inverse;
-    long double tail = 1414477.0L / 267386880.0L;
-    tail = 511.0L / 1216512.0L + inverse2 * tail;
-    tail = 127.0L / 430080.0L + inverse2 * tail;
-    tail = 31.0L / 80640.0L + inverse2 * tail;
-    tail = 7.0L / 5760.0L + inverse2 * tail;
-    tail = 1.0L / 48.0L + inverse2 * tail;
-    const long double extended_pi = acosl(-1.0L);
-    const long double extended_two_pi = 2.0L * extended_pi;
-    const long double angle = 0.5L * extended_t * logl(extended_t / extended_two_pi) - 0.5L * extended_t - extended_pi / 8.0L + inverse * tail;
-    const long double extended_tau = extended_t / extended_two_pi;
-    const long double extended_alpha = sqrtl(extended_tau);
-    const double tau = (double)extended_tau;
-    const double alpha = (double)extended_alpha;
+#if defined(__clang__)
+#pragma float_control(precise, on, push)
+#endif
+
+typedef struct {
+    double hi;
+    double lo;
+} DoubleDouble;
+
+EXACT_ARITHMETIC static DoubleDouble two_sum(double a, double b) {
+    DoubleDouble result;
+    result.hi = a + b;
+    const double b_part = result.hi - a;
+    result.lo = (a - (result.hi - b_part)) + (b - b_part);
+    return result;
+}
+
+EXACT_ARITHMETIC static DoubleDouble quick_two_sum(double a, double b) {
+    DoubleDouble result;
+    result.hi = a + b;
+    result.lo = b - (result.hi - a);
+    return result;
+}
+
+EXACT_ARITHMETIC static DoubleDouble two_product(double a, double b) {
+    DoubleDouble result;
+    result.hi = a * b;
+    result.lo = fma(a, b, -result.hi);
+    return result;
+}
+
+EXACT_ARITHMETIC static DoubleDouble dd_add(DoubleDouble a, DoubleDouble b) {
+    DoubleDouble sum = two_sum(a.hi, b.hi);
+    const DoubleDouble tails = two_sum(a.lo, b.lo);
+    sum.lo += tails.hi;
+    sum = quick_two_sum(sum.hi, sum.lo);
+    sum.lo += tails.lo;
+    return quick_two_sum(sum.hi, sum.lo);
+}
+
+EXACT_ARITHMETIC static DoubleDouble dd_add_double(DoubleDouble a, double b) {
+    DoubleDouble sum = two_sum(a.hi, b);
+    sum.lo += a.lo;
+    return quick_two_sum(sum.hi, sum.lo);
+}
+
+EXACT_ARITHMETIC static DoubleDouble dd_multiply(DoubleDouble a, DoubleDouble b) {
+    DoubleDouble product = two_product(a.hi, b.hi);
+    product.lo += a.hi * b.lo + a.lo * b.hi;
+    return quick_two_sum(product.hi, product.lo);
+}
+
+EXACT_ARITHMETIC static DoubleDouble dd_multiply_double(DoubleDouble a, double b) {
+    DoubleDouble product = two_product(a.hi, b);
+    product.lo += a.lo * b;
+    return quick_two_sum(product.hi, product.lo);
+}
+
+EXACT_ARITHMETIC static DoubleDouble log_double_double(double x) {
+    int exponent;
+    double mantissa = frexp(x, &exponent);
+    if (mantissa < 0.70710678118654752) {
+        mantissa *= 2.0;
+        --exponent;
+    }
+    const double numerator = mantissa - 1.0;
+    const DoubleDouble denominator = two_sum(mantissa, 1.0);
+    const double quotient = numerator / denominator.hi;
+    const double residual = fma(-quotient, denominator.hi, numerator) - quotient * denominator.lo;
+    const DoubleDouble ratio = quick_two_sum(quotient, residual / denominator.hi);
+    const DoubleDouble squared = dd_multiply(ratio, ratio);
+    DoubleDouble series = {1.0 / 45.0, 0.0};
+    for (int power = 21; power >= 0; --power) {
+        const double odd = (double)(2 * power + 1);
+        const double reciprocal = 1.0 / odd;
+        const DoubleDouble term = {reciprocal, fma(-reciprocal, odd, 1.0) / odd};
+        series = dd_add(dd_multiply(series, squared), term);
+    }
+    const DoubleDouble log_two = {6.9314718055994529e-01, 2.3190468138462996e-17};
+    return dd_add(dd_multiply(dd_multiply_double(ratio, 2.0), series), dd_multiply_double(log_two, (double)exponent));
+}
+
+EXACT_ARITHMETIC static DoubleDouble theta_double_double(double t) {
+    const DoubleDouble minus_log_two_pi = {-1.8378770664093456, 7.756588316134483e-17};
+    const DoubleDouble minus_pi_over_8 = {-0.39269908169872414, -1.5308084989341915e-17};
+    const double half = 0.5 * t;
+    DoubleDouble log_ratio = log_double_double(t);
+    log_ratio = dd_add(log_ratio, minus_log_two_pi);
+    DoubleDouble value = dd_multiply_double(log_ratio, half);
+    value = dd_add_double(value, -half);
+    value = dd_add(value, minus_pi_over_8);
+    const double inverse = 1.0 / t;
+    const double inverse2 = inverse * inverse;
+    double tail = 1414477.0 / 267386880.0;
+    tail = 511.0 / 1216512.0 + inverse2 * tail;
+    tail = 127.0 / 430080.0 + inverse2 * tail;
+    tail = 31.0 / 80640.0 + inverse2 * tail;
+    tail = 7.0 / 5760.0 + inverse2 * tail;
+    tail = 1.0 / 48.0 + inverse2 * tail;
+    return dd_add_double(value, inverse * tail);
+}
+
+EXACT_ARITHMETIC static void build_accurate_log_tails(void) {
+    const size_t length = terms_length;
+#if defined(_WIN32)
+    double *tails = malloc(length * sizeof(*tails));
+#else
+    double *tails = aligned_alloc(64, length * sizeof(*tails));
+#endif
+    DoubleDouble *logs = malloc((length + 1) * sizeof(*logs));
+    size_t *factors = calloc(length + 1, sizeof(*factors));
+    if (!tails || !logs || !factors) {
+        die("not enough memory");
+    }
+    logs[1].hi = 0.0;
+    logs[1].lo = 0.0;
+    for (size_t value = 2; value <= length; ++value) {
+        if (factors[value] == 0) {
+            logs[value] = log_double_double((double)value);
+            if (value <= length / value) {
+                for (size_t multiple = value * value; multiple <= length; multiple += value) {
+                    if (factors[multiple] == 0) {
+                        factors[multiple] = value;
+                    }
+                }
+            }
+        } else {
+            logs[value] = dd_add(logs[factors[value]], logs[value / factors[value]]);
+        }
+    }
+    for (size_t n = 0; n < length; ++n) {
+        tails[n] = dd_add_double(logs[n + 1], -log_terms[n]).hi;
+    }
+    free(factors);
+    free(logs);
+    accurate_log_tails = tails;
+    accurate_log_tails_length = length;
+}
+
+#if !defined(_WIN32)
+static pthread_once_t accurate_log_tails_once = PTHREAD_ONCE_INIT;
+#endif
+
+static void ensure_accurate_log_tails(size_t needed) {
+    if (!terms_locked) {
+        die("accurate evaluation needs the term tables to be final");
+    }
+#if !defined(_WIN32)
+    pthread_once(&accurate_log_tails_once, build_accurate_log_tails);
+#else
+    if (!accurate_log_tails) {
+        build_accurate_log_tails();
+    }
+#endif
+    if (needed > accurate_log_tails_length) {
+        die("requested height exceeded its working estimate");
+    }
+}
+
+#define ACCURATE_TERM_BLOCK 256
+
+EXACT_ARITHMETIC static double hardy_z_accurate(double t) {
+    const DoubleDouble angle = theta_double_double(t);
+    const double tau = t / TWO_PI;
+    const double alpha = sqrt(tau);
     const size_t count = (size_t)alpha;
     ensure_terms(count);
-    long double sum = 0.0L;
-    for (size_t n = 0; n < count; ++n) {
-        const long double value = (long double)(n + 1);
-        sum += cosl(angle - extended_t * logl(value)) / sqrtl(value);
+    ensure_accurate_log_tails(count);
+    const double *heads = log_terms;
+    const double *tails = accurate_log_tails;
+    const double *weights = inv_sqrt_terms;
+    double terms[ACCURATE_TERM_BLOCK];
+    double sums[4] = {0.0, 0.0, 0.0, 0.0};
+    for (size_t block = 0; block < count; block += ACCURATE_TERM_BLOCK) {
+        const size_t length = count - block < ACCURATE_TERM_BLOCK ? count - block : ACCURATE_TERM_BLOCK;
+        for (size_t k = 0; k < length; ++k) {
+            const size_t n = block + k;
+            const double product = t * heads[n];
+            const double product_tail = fma(t, heads[n], -product) + t * tails[n];
+            const double phase = angle.hi - product;
+            const double product_part = angle.hi - phase;
+            const double phase_tail = ((angle.hi - (phase + product_part)) + (product_part - product)) + angle.lo - product_tail;
+            const double multiple = nearbyint(phase * 0.15915494309189535);
+            const double turns = multiple * 6.283185307179586;
+            const double turns_tail = fma(multiple, 6.283185307179586, -turns);
+            const double reduced = (phase - turns) + ((phase_tail - turns_tail) - multiple * 2.4492935982947064e-16);
+            const double absolute = fabs(reduced);
+            const double reflected = (3.141592653589793 - absolute) + 1.2246467991473532e-16;
+            const double folded = reflected < absolute ? reflected : absolute;
+            const double squared = folded * folded;
+            double polynomial = -1.0 / 1124000727777607680000.0;
+            polynomial = 1.0 / 2432902008176640000.0 + squared * polynomial;
+            polynomial = -1.0 / 6402373705728000.0 + squared * polynomial;
+            polynomial = 1.0 / 20922789888000.0 + squared * polynomial;
+            polynomial = -1.0 / 87178291200.0 + squared * polynomial;
+            polynomial = 1.0 / 479001600.0 + squared * polynomial;
+            polynomial = -1.0 / 3628800.0 + squared * polynomial;
+            polynomial = 1.0 / 40320.0 + squared * polynomial;
+            polynomial = -1.0 / 720.0 + squared * polynomial;
+            polynomial = 1.0 / 24.0 + squared * polynomial;
+            polynomial = -0.5 + squared * polynomial;
+            const double cosine = 1.0 + squared * polynomial;
+            terms[k] = (reflected < absolute ? -cosine : cosine) * weights[n];
+        }
+        size_t k = 0;
+        for (; k + 4 <= length; k += 4) {
+            sums[0] += terms[k];
+            sums[1] += terms[k + 1];
+            sums[2] += terms[k + 2];
+            sums[3] += terms[k + 3];
+        }
+        for (; k < length; ++k) {
+            sums[0] += terms[k];
+        }
     }
-    const long double remainder = (1.0L / sqrtl(extended_alpha)) * correction(alpha - (double)count, tau);
-    return (double)(2.0L * sum + ((count & 1U) ? remainder : -remainder));
+    const double sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    const double remainder = correction(alpha - (double)count, tau) / sqrt(alpha);
+    return 2.0 * sum + ((count & 1U) ? remainder : -remainder);
 }
+
+#if defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 static double gram_point(int64_t index, double guess, double *derivative) {
     const double target = (double)index * PI;
@@ -640,7 +867,6 @@ static double gram_point(int64_t index, double guess, double *derivative) {
 
 static double gram_value(double point, int64_t index) {
     const double value = hardy_z_with_angle(point, (double)index * PI);
-    /* Do not make a block boundary from a sign that accurate subdivision reverses. */
     if (point >= EXTENDED_PHASE_HEIGHT && fabs(value) < GRAM_SIGN_GUARD) {
         const double accurate = hardy_z_accurate(point);
         if ((value < 0.0 && accurate >= 0.0) || (value > 0.0 && accurate <= 0.0)) {
@@ -673,12 +899,12 @@ static void evaluate_gram_batch(GramSample *samples, size_t count) {
     }
 }
 
-static double refine_root_with_mode(double left, double right, double left_z, double right_z, int accurate, double *slope) {
+static double refine_root_with_mode(double left, double right, double left_z, double right_z, int accurate, int known_accurate, double *slope) {
     double a = left;
     double b = right;
     double c = right;
-    double fa = accurate ? hardy_z_accurate(left) : left_z;
-    double fb = accurate ? hardy_z_accurate(right) : right_z;
+    double fa = accurate && !known_accurate ? hardy_z_accurate(left) : left_z;
+    double fb = accurate && !known_accurate ? hardy_z_accurate(right) : right_z;
     double fc = fb;
     double d = b - a;
     double e = d;
@@ -746,12 +972,12 @@ static double refine_root_with_mode(double left, double right, double left_z, do
     return b;
 }
 
-static double refine_root(double left, double right, double left_z, double right_z, int accurate) {
+static double refine_root(double left, double right, double left_z, double right_z, int accurate, int known_accurate) {
     double slope;
     if (accurate || (left >= EXTENDED_PHASE_HEIGHT && right - left < 0.08)) {
-        return refine_root_with_mode(left, right, left_z, right_z, 1, &slope);
+        return refine_root_with_mode(left, right, left_z, right_z, 1, known_accurate, &slope);
     }
-    const double root = refine_root_with_mode(left, right, left_z, right_z, 0, &slope);
+    const double root = refine_root_with_mode(left, right, left_z, right_z, 0, 0, &slope);
     (void)slope;
     const double scaled = root * 1.0e6;
     const double rounding_distance = fabs((scaled - floor(scaled)) - 0.5);
@@ -772,7 +998,7 @@ static void refine_root_work(void *argument, size_t begin, size_t end) {
     RootBatch *batch = argument;
     for (size_t n = begin; n < end; ++n) {
         const Bracket *bracket = &batch->brackets[n];
-        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi, bracket->accurate);
+        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi, bracket->accurate, bracket->accurate_values);
         if (!(root >= bracket->lo && root <= bracket->hi) || !isfinite(root)) {
             die("root refinement escaped its bracket");
         }
@@ -794,7 +1020,7 @@ static void refine_root_batch(RootBatch *batch, size_t reserved_processors) {
 #endif
     for (size_t n = 0; n < batch->count; ++n) {
         const Bracket *bracket = &batch->brackets[n];
-        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi, bracket->accurate);
+        const double root = refine_root(bracket->lo, bracket->hi, bracket->zlo, bracket->zhi, bracket->accurate, bracket->accurate_values);
         if (!(root >= bracket->lo && root <= bracket->hi) || !isfinite(root)) {
             die("root refinement escaped its bracket");
         }
@@ -826,21 +1052,52 @@ static void complete_root_batch(RootPipeline *pipeline) {
 #endif
 }
 
+static void grow_root_batch(RootBatch *batch, size_t needed) {
+    if (needed <= batch->allocated) {
+        return;
+    }
+    const size_t allocated = needed > 2 * batch->allocated ? needed : 2 * batch->allocated;
+    Bracket *brackets = realloc(batch->brackets, allocated * sizeof(*brackets));
+    if (!brackets) {
+        die("not enough memory");
+    }
+    batch->brackets = brackets;
+    double *roots = realloc(batch->roots, allocated * sizeof(*roots));
+    if (!roots) {
+        die("not enough memory");
+    }
+    batch->roots = roots;
+    batch->allocated = allocated;
+}
+
 static void dispatch_root_batch(RootPipeline *pipeline) {
     RootBatch *batch = &pipeline->batches[pipeline->active];
+    const size_t held = (size_t)(pipeline->submitted - pipeline->released);
+    const size_t ready = batch->count - held;
 #if !defined(_WIN32)
-    if (batch->count >= 128 && logical_processors > 1) {
+    if (ready >= 128 && logical_processors > 1) {
         complete_root_batch(pipeline);
         const size_t index = pipeline->active;
+        RootBatch *next = &pipeline->batches[index ^ 1U];
+        grow_root_batch(next, held);
+        memcpy(next->brackets, batch->brackets + ready, held * sizeof(*batch->brackets));
+        next->count = held;
+        batch->count = ready;
         start_worker_pool(refine_root_work, batch, batch->count, ROOT_WORK_CHUNK);
         pipeline->running = index;
         pipeline->has_running = 1;
         pipeline->active ^= 1U;
+        pipeline->dispatch_at = pipeline->released + pipeline->capacity;
         return;
     }
 #endif
+    complete_root_batch(pipeline);
+    batch->count = ready;
     refine_root_batch(batch, 0);
     emit_root_batch(pipeline, pipeline->active);
+    memmove(batch->brackets, batch->brackets + ready, held * sizeof(*batch->brackets));
+    batch->count = held;
+    pipeline->dispatch_at = pipeline->released + pipeline->capacity;
 }
 
 static void finish_root_pipeline(RootPipeline *pipeline) {
@@ -852,16 +1109,24 @@ static void finish_root_pipeline(RootPipeline *pipeline) {
     }
 }
 
-static void queue_root(RootPipeline *pipeline, double lo, double hi, double zlo, double zhi, int accurate) {
+static void queue_root(RootPipeline *pipeline, double lo, double hi, double zlo, double zhi, int accurate, int accurate_values) {
     RootBatch *batch = &pipeline->batches[pipeline->active];
+    if (batch->count == batch->allocated) {
+        grow_root_batch(batch, batch->count + 1);
+    }
     Bracket *root = &batch->brackets[batch->count++];
     root->lo = lo;
     root->hi = hi;
     root->zlo = zlo;
     root->zhi = zhi;
     root->accurate = accurate;
+    root->accurate_values = accurate_values;
     ++pipeline->submitted;
-    if (batch->count == pipeline->capacity) {
+}
+
+static void release_roots(RootPipeline *pipeline, uint64_t released) {
+    pipeline->released = released;
+    if (released >= pipeline->dispatch_at) {
         dispatch_root_batch(pipeline);
     }
 }
@@ -869,30 +1134,58 @@ static void queue_root(RootPipeline *pipeline, double lo, double hi, double zlo,
 typedef struct {
     double left;
     double right;
-    double *values;
     size_t pieces;
+    double *points;
+    double *values;
+    unsigned char *exact;
+    const double *previous_points;
+    const double *previous_values;
+    const unsigned char *previous_exact;
+    const double *fast_points;
+    const double *fast_values;
 } AccurateBracketPass;
 
 static void evaluate_accurate_bracket_work(void *argument, size_t begin, size_t end) {
     AccurateBracketPass *pass = argument;
     for (size_t piece = begin; piece < end; ++piece) {
         const double t = pass->left + (pass->right - pass->left) * (double)piece / (double)pass->pieces;
-        pass->values[piece] = hardy_z_accurate(t);
+        pass->points[piece] = t;
+        const int even = (piece & 1U) == 0;
+        if (pass->previous_points && even && t == pass->previous_points[piece / 2]) {
+            pass->values[piece] = pass->previous_values[piece / 2];
+            pass->exact[piece] = pass->previous_exact[piece / 2];
+            continue;
+        }
+        double fast;
+        if (pass->fast_points && even && piece != 0 && piece != pass->pieces && t == pass->fast_points[piece / 2]) {
+            fast = pass->fast_values[piece / 2];
+        } else {
+            fast = hardy_z(t);
+        }
+        if (fabs(fast) > ACCURATE_SIGN_GUARD) {
+            pass->values[piece] = fast;
+            pass->exact[piece] = 0;
+        } else {
+            pass->values[piece] = hardy_z_accurate(t);
+            pass->exact[piece] = 1;
+        }
     }
 }
 
-static void evaluate_accurate_bracket_pass(AccurateBracketPass *pass) {
+static void evaluate_accurate_bracket_pass(AccurateBracketPass *pass, int use_pool) {
 #if !defined(_WIN32)
-    if (pass->pieces >= 4 && logical_processors > 1) {
+    if (use_pool && pass->pieces >= ACCURATE_POOL_PIECES && logical_processors > 1) {
         start_worker_pool(evaluate_accurate_bracket_work, pass, pass->pieces + 1, 1);
         wait_worker_pool();
         return;
     }
+#else
+    (void)use_pool;
 #endif
     evaluate_accurate_bracket_work(pass, 0, pass->pieces + 1);
 }
 
-static size_t find_brackets(double left, double right, double left_z, double right_z, size_t required, int *confirmed, Bracket **brackets, size_t *capacity, size_t max_passes, double min_cell_width) {
+static size_t find_brackets(double left, double right, double left_z, double right_z, size_t required, int *confirmed, Bracket **brackets, size_t *capacity, size_t max_passes, double min_cell_width, int use_pool) {
     *confirmed = 0;
     if (required == 0) {
         return 0;
@@ -909,12 +1202,22 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             pieces = 4;
         }
     }
-    /* A matching grid can still hide an even pair, so confirm it twice finer. */
     size_t qualifying_found = SIZE_MAX;
     size_t consecutive_matches = 0;
+    size_t result = 0;
+    double *previous_points = NULL;
+    double *previous_values = NULL;
+    unsigned char *previous_exact = NULL;
+    size_t *previous_bracket_pieces = NULL;
+    size_t previous_pieces = 0;
+    int previous_accurate = 0;
     for (size_t pass = 0; pass < max_passes; ++pass) {
         const double cell_width = (right - left) / (double)pieces;
         const int accurate = right >= EXTENDED_PHASE_HEIGHT && cell_width < 0.08;
+        if (accurate && !use_pool && pieces > WORKER_ACCURATE_PIECES) {
+            result = SIZE_MAX;
+            break;
+        }
         if (*capacity < pieces) {
             Bracket *new_brackets = realloc(*brackets, pieces * sizeof(**brackets));
             if (!new_brackets) {
@@ -923,32 +1226,67 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             *brackets = new_brackets;
             *capacity = pieces;
         }
-        double *accurate_values = NULL;
+        double *points = malloc((pieces + 1) * sizeof(*points));
+        double *values = malloc((pieces + 1) * sizeof(*values));
+        unsigned char *exact = calloc(pieces + 1, sizeof(*exact));
+        size_t *bracket_pieces = malloc(pieces * sizeof(*bracket_pieces));
+        if (!points || !values || !exact || !bracket_pieces) {
+            die("not enough memory");
+        }
+        const int reuse = previous_points != NULL && previous_accurate == accurate && previous_pieces * 2 == pieces;
         if (accurate) {
-            accurate_values = malloc((pieces + 1) * sizeof(*accurate_values));
-            if (!accurate_values) {
-                die("not enough memory");
-            }
-            AccurateBracketPass accurate_pass = {left, right, accurate_values, pieces};
-            evaluate_accurate_bracket_pass(&accurate_pass);
+            const int fast_reuse = previous_points != NULL && !previous_accurate && previous_pieces * 2 == pieces;
+            AccurateBracketPass accurate_pass = {left, right, pieces, points, values, exact, reuse ? previous_points : NULL, reuse ? previous_values : NULL, reuse ? previous_exact : NULL, fast_reuse ? previous_points : NULL, fast_reuse ? previous_values : NULL};
+            evaluate_accurate_bracket_pass(&accurate_pass, use_pool);
+        } else {
+            points[0] = left;
+            values[0] = left_z;
         }
         size_t found = 0;
         double previous_t = left;
-        double previous_z = accurate ? accurate_values[0] : left_z;
+        double previous_z = values[0];
+        int previous_known = accurate && points[0] == left;
         for (size_t piece = 1; piece <= pieces; ++piece) {
             const double t = left + (right - left) * (double)piece / (double)pieces;
-            const double z = accurate ? accurate_values[piece] : (piece == pieces ? right_z : hardy_z(t));
+            double z;
+            int known = 0;
+            if (accurate) {
+                z = values[piece];
+                known = points[piece] == t;
+            } else {
+                if (piece == pieces) {
+                    z = right_z;
+                } else if (reuse && (piece & 1U) == 0 && t == previous_points[piece / 2]) {
+                    z = previous_values[piece / 2];
+                } else {
+                    z = hardy_z(t);
+                }
+                points[piece] = t;
+                values[piece] = z;
+            }
             if ((previous_z < 0.0 && z > 0.0) || (previous_z > 0.0 && z < 0.0)) {
                 (*brackets)[found].lo = previous_t;
                 (*brackets)[found].hi = t;
                 (*brackets)[found].zlo = previous_z;
                 (*brackets)[found].zhi = z;
+                (*brackets)[found].accurate_values = previous_known && known;
+                bracket_pieces[found] = piece;
                 ++found;
             }
             previous_t = t;
             previous_z = z;
+            previous_known = known;
         }
-        free(accurate_values);
+        free(previous_points);
+        free(previous_values);
+        free(previous_exact);
+        free(previous_bracket_pieces);
+        previous_points = points;
+        previous_values = values;
+        previous_exact = exact;
+        previous_bracket_pieces = bracket_pieces;
+        previous_pieces = pieces;
+        previous_accurate = accurate;
         if (found >= required) {
             if (found == qualifying_found) {
                 ++consecutive_matches;
@@ -958,19 +1296,130 @@ static size_t find_brackets(double left, double right, double left_z, double rig
             }
             if (consecutive_matches == 3) {
                 *confirmed = 1;
-                return found;
+                result = found;
+                break;
             }
         } else {
             qualifying_found = SIZE_MAX;
             consecutive_matches = 0;
         }
         if (pass + 1 == max_passes || cell_width <= min_cell_width) {
-            return found;
+            result = found;
+            break;
         }
         if (pieces > SIZE_MAX / 2) {
             die("bracket subdivision overflow");
         }
         pieces *= 2;
+    }
+    if (result != SIZE_MAX && previous_accurate) {
+        for (size_t n = 0; n < result; ++n) {
+            const size_t piece = previous_bracket_pieces[n];
+            for (size_t end = piece - 1; end <= piece; ++end) {
+                if (!previous_exact[end]) {
+                    previous_values[end] = hardy_z_accurate(previous_points[end]);
+                    previous_exact[end] = 1;
+                }
+            }
+            (*brackets)[n].zlo = previous_values[piece - 1];
+            (*brackets)[n].zhi = previous_values[piece];
+        }
+    }
+    free(previous_points);
+    free(previous_values);
+    free(previous_exact);
+    free(previous_bracket_pieces);
+    return result;
+}
+
+typedef struct {
+    GramSample left;
+    GramSample right;
+    size_t requested;
+    Bracket *brackets;
+    size_t capacity;
+    size_t found;
+    int confirmed;
+    int deep_refined;
+} GramBlockJob;
+
+static void resolve_gram_block(GramBlockJob *job, int use_pool) {
+    job->found = find_brackets(job->left.point, job->right.point, job->left.value, job->right.value, job->requested, &job->confirmed, &job->brackets, &job->capacity, BRACKET_REFINEMENT_PASSES, 0.0, use_pool);
+    job->deep_refined = 0;
+    if (job->found != SIZE_MAX && !job->confirmed && job->found >= job->requested) {
+        job->found = find_brackets(job->left.point, job->right.point, job->left.value, job->right.value, job->requested, &job->confirmed, &job->brackets, &job->capacity, DEEP_BRACKET_REFINEMENT_PASSES, DEEP_BRACKET_MIN_CELL, use_pool);
+        job->deep_refined = 1;
+    }
+}
+
+#if !defined(_WIN32)
+static void resolve_gram_block_work(void *argument, size_t begin, size_t end) {
+    GramBlockJob *jobs = argument;
+    for (size_t n = begin; n < end; ++n) {
+        resolve_gram_block(&jobs[n], 0);
+    }
+}
+#endif
+
+static void resolve_gram_blocks(GramBlockJob *jobs, size_t count) {
+#if !defined(_WIN32)
+    if (count >= 32 && logical_processors > 1) {
+        start_worker_pool(resolve_gram_block_work, jobs, count, 1);
+        wait_worker_pool();
+        return;
+    }
+#endif
+    for (size_t n = 0; n < count; ++n) {
+        resolve_gram_block(&jobs[n], 1);
+    }
+}
+
+typedef struct {
+    GramSample sample;
+    uint64_t roots;
+} GramBoundary;
+
+typedef struct {
+    GramBoundary boundaries[GRAM_BOUNDARY_SLOTS];
+    size_t newest;
+    size_t count;
+} GramLookback;
+
+static void push_gram_boundary(GramLookback *lookback, RootPipeline *pipeline, double point, double value, int64_t index) {
+    lookback->newest = (lookback->newest + 1) & (GRAM_BOUNDARY_SLOTS - 1);
+    GramBoundary *boundary = &lookback->boundaries[lookback->newest];
+    boundary->sample.point = point;
+    boundary->sample.value = value;
+    boundary->sample.index = index;
+    boundary->roots = pipeline->submitted;
+    if (lookback->count > GRAM_LOOKBACK_BLOCKS) {
+        release_roots(pipeline, lookback->boundaries[(lookback->newest - GRAM_LOOKBACK_BLOCKS) & (GRAM_BOUNDARY_SLOTS - 1)].roots);
+    } else {
+        ++lookback->count;
+    }
+}
+
+static int resolve_with_held_blocks(GramLookback *lookback, RootPipeline *pipeline, GramBlockJob *job, const GramSample *right) {
+    for (size_t depth = 1; depth < lookback->count; ++depth) {
+        const GramBoundary *boundary = &lookback->boundaries[(lookback->newest - depth) & (GRAM_BOUNDARY_SLOTS - 1)];
+        const size_t span = (size_t)(right->index - boundary->sample.index);
+        if (span > MAX_GRAM_BLOCK_SPAN) {
+            break;
+        }
+        job->left = boundary->sample;
+        job->right = *right;
+        job->requested = span;
+        resolve_gram_block(job, 1);
+        if (job->confirmed && job->found == span) {
+            pipeline->batches[pipeline->active].count -= (size_t)(pipeline->submitted - boundary->roots);
+            pipeline->submitted = boundary->roots;
+            lookback->newest = (lookback->newest - depth) & (GRAM_BOUNDARY_SLOTS - 1);
+            lookback->count -= depth;
+            return 1;
+        }
+        if (job->found >= span) {
+            break;
+        }
     }
     return 0;
 }
@@ -1002,7 +1451,8 @@ typedef struct {
  * Rosser exception ranges that require finding more zeros than their Gram span would cause one to
  * expect. Entries up to 400 million are derived from the published Rosser exceptions used by
  * mpmath. The entries from 400 million to 500 million agree with Table 7 (type 2, n/10^8 = 4) of
- * van de Lune, te Riele, and Winter, Math. Comp. 46 (1986), 667-681.
+ * van de Lune, te Riele, and Winter, Math. Comp. 46 (1986), 667-681, except 469057449, which is not
+ * in that table and was found by this program.
  */
 #define FORCED_TRIPLE(index) { index, index + 1U, 3U }
 static const ForcedScanRange forced_scan_ranges[] = {
@@ -1071,7 +1521,7 @@ static const ForcedScanRange forced_scan_ranges[] = {
     FORCED_TRIPLE(452435916U), FORCED_TRIPLE(453469451U), FORCED_TRIPLE(453539326U), FORCED_TRIPLE(457749449U),
     FORCED_TRIPLE(458853529U), FORCED_TRIPLE(459628420U), FORCED_TRIPLE(459689580U), FORCED_TRIPLE(461962122U),
     FORCED_TRIPLE(464447721U), FORCED_TRIPLE(465484391U), FORCED_TRIPLE(466303779U), FORCED_TRIPLE(466955362U),
-    FORCED_TRIPLE(468958120U), FORCED_TRIPLE(470355170U), FORCED_TRIPLE(472263220U), FORCED_TRIPLE(473960916U),
+    FORCED_TRIPLE(468958120U), FORCED_TRIPLE(469057449U), FORCED_TRIPLE(470355170U), FORCED_TRIPLE(472263220U), FORCED_TRIPLE(473960916U),
     FORCED_TRIPLE(475346894U), FORCED_TRIPLE(475879516U), FORCED_TRIPLE(478917095U), FORCED_TRIPLE(480397014U),
     FORCED_TRIPLE(480453360U), FORCED_TRIPLE(482085847U), FORCED_TRIPLE(483148290U), FORCED_TRIPLE(485349661U),
     FORCED_TRIPLE(485365407U), FORCED_TRIPLE(486250456U), FORCED_TRIPLE(490486078U), FORCED_TRIPLE(491776857U),
@@ -1125,7 +1575,7 @@ static int gram_block_has_expected_zeros(const GramSample *left, const GramSampl
     Bracket *brackets = NULL;
     size_t capacity = 0;
     int confirmed;
-    const size_t found = find_brackets(left->point, right->point, left->value, right->value, expected, &confirmed, &brackets, &capacity, BRACKET_REFINEMENT_PASSES, 0.0);
+    const size_t found = find_brackets(left->point, right->point, left->value, right->value, expected, &confirmed, &brackets, &capacity, BRACKET_REFINEMENT_PASSES, 0.0, 1);
     free(brackets);
     return confirmed && found == expected;
 }
@@ -1234,21 +1684,17 @@ int main(int argc, char **argv) {
     root_pipeline.first_output_index = start + 1;
     root_pipeline.last_output_index = end;
     root_pipeline.capacity = wanted < ROOT_BATCH_CAPACITY ? (size_t)wanted : ROOT_BATCH_CAPACITY;
+    root_pipeline.dispatch_at = root_pipeline.capacity;
     for (size_t n = 0; n < 2; ++n) {
-        root_pipeline.batches[n].brackets = malloc(root_pipeline.capacity * sizeof(*root_pipeline.batches[n].brackets));
-        root_pipeline.batches[n].roots = malloc(root_pipeline.capacity * sizeof(*root_pipeline.batches[n].roots));
+        root_pipeline.batches[n].allocated = root_pipeline.capacity + 64;
+        root_pipeline.batches[n].brackets = malloc(root_pipeline.batches[n].allocated * sizeof(*root_pipeline.batches[n].brackets));
+        root_pipeline.batches[n].roots = malloc(root_pipeline.batches[n].allocated * sizeof(*root_pipeline.batches[n].roots));
         if (!root_pipeline.batches[n].brackets
             || !root_pipeline.batches[n].roots) {
             die("not enough memory");
         }
     }
-    Bracket *brackets = NULL;
-    size_t bracket_capacity = 0;
-    const size_t gram_capacity = wanted < GRAM_BATCH_CAPACITY ? (size_t)wanted : GRAM_BATCH_CAPACITY;
-    GramSample *gram_samples = malloc(gram_capacity * sizeof(*gram_samples));
-    if (!gram_samples) {
-        die("not enough memory");
-    }
+    GramBlockJob fallback_job = {0};
     double previous_derivative;
     double block_left;
     double block_left_z;
@@ -1260,7 +1706,7 @@ int main(int argc, char **argv) {
         block_left_z = hardy_z_with_angle(block_left, 0.0);
         const double first_left_z = hardy_z(10.0);
         if ((first_left_z < 0.0 && block_left_z > 0.0) || (first_left_z > 0.0 && block_left_z < 0.0)) {
-            queue_root(&root_pipeline, 10.0, block_left, first_left_z, block_left_z, 0);
+            queue_root(&root_pipeline, 10.0, block_left, first_left_z, block_left_z, 0, 0);
         }
         block_left_index = 0;
         gram_index = 1;
@@ -1275,9 +1721,24 @@ int main(int argc, char **argv) {
         root_pipeline.next_root_index = anchor_count;
         (void)theta_and_derivative(block_left, &previous_derivative);
     }
+    const uint64_t limit = end - anchor_count;
+    const size_t gram_capacity = limit + GRAM_LOOKAHEAD < GRAM_BATCH_CAPACITY ? (size_t)limit + GRAM_LOOKAHEAD : GRAM_BATCH_CAPACITY;
+    GramSample *gram_samples = malloc(gram_capacity * sizeof(*gram_samples));
+    GramBlockJob *block_jobs = calloc(gram_capacity, sizeof(*block_jobs));
+    if (!gram_samples || !block_jobs) {
+        die("not enough memory");
+    }
+    GramLookback lookback = {0};
+    lookback.boundaries[0].sample.point = block_left;
+    lookback.boundaries[0].sample.value = block_left_z;
+    lookback.boundaries[0].sample.index = block_left_index;
+    lookback.boundaries[0].roots = root_pipeline.submitted;
+    lookback.count = 1;
+    root_pipeline.released = root_pipeline.submitted;
+    size_t block_extensions = 0;
     double previous_gram = block_left;
-    while (anchor_count + root_pipeline.submitted < end) {
-        uint64_t remaining = end - anchor_count - root_pipeline.submitted;
+    while (root_pipeline.released < limit) {
+        uint64_t remaining = limit - root_pipeline.submitted + GRAM_LOOKAHEAD;
         const size_t gram_count = remaining < gram_capacity ? (size_t)remaining : gram_capacity;
         for (size_t n = 0; n < gram_count; ++n) {
             const double step = PI / previous_derivative;
@@ -1290,11 +1751,30 @@ int main(int argc, char **argv) {
         }
         complete_root_batch(&root_pipeline);
         evaluate_gram_batch(gram_samples, gram_count);
-        for (size_t sample_index = 0; sample_index < gram_count && anchor_count + root_pipeline.submitted < end; ++sample_index) {
+        size_t job_count = 0;
+        GramSample job_left = {block_left, block_left_z, block_left_index};
+        for (size_t sample_index = 0; sample_index < gram_count; ++sample_index) {
+            const GramSample *sample = &gram_samples[sample_index];
+            if (!good_gram_sample(sample)) {
+                continue;
+            }
+            const size_t expected = (size_t)(sample->index - job_left.index);
+            const size_t forced_target = forced_scan_target(job_left.index, sample->index);
+            if ((expected != 1 || forced_target != 0) && expected <= MAX_GRAM_BLOCK_SPAN) {
+                GramBlockJob *job = &block_jobs[job_count++];
+                job->left = job_left;
+                job->right = *sample;
+                job->requested = forced_target != 0 ? forced_target : expected;
+            }
+            job_left = *sample;
+        }
+        resolve_gram_blocks(block_jobs, job_count);
+        size_t next_job = 0;
+        for (size_t sample_index = 0; sample_index < gram_count && root_pipeline.released < limit; ++sample_index) {
             const double gram = gram_samples[sample_index].point;
             const double gram_z = gram_samples[sample_index].value;
             const int64_t current_index = gram_samples[sample_index].index;
-            if ((current_index % 1000000) == 0) {
+            if ((current_index % 1000000) == 0 && root_pipeline.submitted < limit) {
                 fprintf(stderr, "progress: Gram index %" PRId64 ", submitted=%" PRIu64 "\n", current_index, root_pipeline.submitted);
             }
             const int expected_sign = (current_index & 1) ? -1 : 1;
@@ -1305,7 +1785,10 @@ int main(int argc, char **argv) {
             const size_t expected = (size_t)(current_index - block_left_index);
             const size_t forced_target = forced_scan_target(block_left_index, current_index);
             if (expected == 1 && forced_target == 0) {
-                queue_root(&root_pipeline, block_left, gram, block_left_z, gram_z, 0);
+                if (root_pipeline.submitted < limit) {
+                    queue_root(&root_pipeline, block_left, gram, block_left_z, gram_z, 0, 0);
+                }
+                push_gram_boundary(&lookback, &root_pipeline, gram, gram_z, current_index);
                 block_left = gram;
                 block_left_z = gram_z;
                 block_left_index = current_index;
@@ -1315,31 +1798,52 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "zetanate: could not resolve the Gram block starting at Gram index %" PRId64 "\n", block_left_index);
                 die("unresolved Gram block");
             }
-            const size_t requested_brackets = forced_target != 0 ? forced_target : expected;
-            int confirmed;
-            size_t found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &confirmed, &brackets, &bracket_capacity, BRACKET_REFINEMENT_PASSES, 0.0);
-            int deep_refined = 0;
-            if (!confirmed && found >= requested_brackets) {
-                /* The grid reached the required count but not on three consecutive passes, as happens for a very close
-                   pair of zeros. Extending the block would not make its grid finer, so refine this same block further. */
-                found = find_brackets(block_left, gram, block_left_z, gram_z, requested_brackets, &confirmed, &brackets, &bracket_capacity, DEEP_BRACKET_REFINEMENT_PASSES, DEEP_BRACKET_MIN_CELL);
-                /* Roots of such a pair sit where Z is nearly flat, so refine them in extended precision. */
-                deep_refined = 1;
+            while (next_job < job_count && block_jobs[next_job].right.index < current_index) {
+                ++next_job;
             }
+            const GramBlockJob *job;
+            if (next_job < job_count && block_jobs[next_job].right.index == current_index && block_jobs[next_job].left.index == block_left_index && block_jobs[next_job].found != SIZE_MAX) {
+                job = &block_jobs[next_job];
+            } else {
+                fallback_job.left.point = block_left;
+                fallback_job.left.value = block_left_z;
+                fallback_job.left.index = block_left_index;
+                fallback_job.right = gram_samples[sample_index];
+                fallback_job.requested = forced_target != 0 ? forced_target : expected;
+                resolve_gram_block(&fallback_job, 1);
+                job = &fallback_job;
+            }
+            const Bracket *brackets = job->brackets;
+            const size_t found = job->found;
+            const int confirmed = job->confirmed;
+            const int deep_refined = job->deep_refined;
             if (forced_target != 0 && found < forced_target) {
                 fprintf(stderr, "WARNING: known excess range not fully separated: " "left=%" PRId64 " right=%" PRId64 " found=%zu\n", block_left_index, current_index, found);
+                ++block_extensions;
                 continue;
             }
             if (!confirmed || found != expected) {
                 fprintf(stderr, "Gram anomaly: left=%" PRId64 " right=%" PRId64 " span=%zu found=%zu\n", block_left_index, current_index, expected, found);
-                continue;
+                if (found < expected && block_extensions != 0 && block_extensions <= GRAM_LOOKBACK_BLOCKS
+                    && resolve_with_held_blocks(&lookback, &root_pipeline, &fallback_job, &gram_samples[sample_index])) {
+                    fprintf(stderr, "Gram block merged backward: left=%" PRId64 " right=%" PRId64 " span=%zu found=%zu\n", fallback_job.left.index, current_index, (size_t)(current_index - fallback_job.left.index), fallback_job.found);
+                    for (size_t n = 0; n < fallback_job.found && root_pipeline.submitted < limit; ++n) {
+                        queue_root(&root_pipeline, fallback_job.brackets[n].lo, fallback_job.brackets[n].hi, fallback_job.brackets[n].zlo, fallback_job.brackets[n].zhi, 1, fallback_job.brackets[n].accurate_values);
+                    }
+                } else {
+                    ++block_extensions;
+                    continue;
+                }
+            } else {
+                for (size_t n = 0; n < found && root_pipeline.submitted < limit; ++n) {
+                    queue_root(&root_pipeline, brackets[n].lo, brackets[n].hi, brackets[n].zlo, brackets[n].zhi, deep_refined, brackets[n].accurate_values);
+                }
             }
-            for (size_t n = 0; n < found && anchor_count + root_pipeline.submitted < end; ++n) {
-                queue_root(&root_pipeline, brackets[n].lo, brackets[n].hi, brackets[n].zlo, brackets[n].zhi, deep_refined);
-            }
+            push_gram_boundary(&lookback, &root_pipeline, gram, gram_z, current_index);
             block_left = gram;
             block_left_z = gram_z;
             block_left_index = current_index;
+            block_extensions = 0;
         }
     }
     finish_root_pipeline(&root_pipeline);
@@ -1348,7 +1852,6 @@ int main(int argc, char **argv) {
     }
     flush_output();
     if (fflush(stdout) == EOF) {
-        free(brackets);
         die("could not write the zero list");
     }
     timespec_get(&finished, TIME_UTC);
@@ -1357,12 +1860,17 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32)
     destroy_worker_pool();
 #endif
-    free(brackets);
+    for (size_t n = 0; n < gram_capacity; ++n) {
+        free(block_jobs[n].brackets);
+    }
+    free(block_jobs);
+    free(fallback_job.brackets);
     free(gram_samples);
     for (size_t n = 0; n < 2; ++n) {
         free(root_pipeline.batches[n].roots);
         free(root_pipeline.batches[n].brackets);
     }
+    free(accurate_log_tails);
     free(inv_sqrt_terms);
     free(log_term_tails);
     free(log_terms);
