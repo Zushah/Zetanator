@@ -647,10 +647,26 @@ EXACT_ARITHMETIC static DoubleDouble quick_two_sum(double a, double b) {
     return result;
 }
 
+#if defined(FP_FAST_FMA) || defined(__FP_FAST_FMA) || defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+EXACT_ARITHMETIC static inline double product_error(double a, double b, double product) {
+    return fma(a, b, -product);
+}
+#else
+EXACT_ARITHMETIC static inline double product_error(double a, double b, double product) {
+    const double a_scaled = 134217729.0 * a;
+    const double a_high = a_scaled - (a_scaled - a);
+    const double a_low = a - a_high;
+    const double b_scaled = 134217729.0 * b;
+    const double b_high = b_scaled - (b_scaled - b);
+    const double b_low = b - b_high;
+    return ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low;
+}
+#endif
+
 EXACT_ARITHMETIC static DoubleDouble two_product(double a, double b) {
     DoubleDouble result;
     result.hi = a * b;
-    result.lo = fma(a, b, -result.hi);
+    result.lo = product_error(a, b, result.hi);
     return result;
 }
 
@@ -691,14 +707,16 @@ EXACT_ARITHMETIC static DoubleDouble log_double_double(double x) {
     const double numerator = mantissa - 1.0;
     const DoubleDouble denominator = two_sum(mantissa, 1.0);
     const double quotient = numerator / denominator.hi;
-    const double residual = fma(-quotient, denominator.hi, numerator) - quotient * denominator.lo;
+    const double scaled = quotient * denominator.hi;
+    const double residual = ((numerator - scaled) - product_error(quotient, denominator.hi, scaled)) - quotient * denominator.lo;
     const DoubleDouble ratio = quick_two_sum(quotient, residual / denominator.hi);
     const DoubleDouble squared = dd_multiply(ratio, ratio);
     DoubleDouble series = {1.0 / 45.0, 0.0};
     for (int power = 21; power >= 0; --power) {
         const double odd = (double)(2 * power + 1);
         const double reciprocal = 1.0 / odd;
-        const DoubleDouble term = {reciprocal, fma(-reciprocal, odd, 1.0) / odd};
+        const double unit = reciprocal * odd;
+        const DoubleDouble term = {reciprocal, ((1.0 - unit) - product_error(reciprocal, odd, unit)) / odd};
         series = dd_add(dd_multiply(series, squared), term);
     }
     const DoubleDouble log_two = {6.9314718055994529e-01, 2.3190468138462996e-17};
@@ -801,13 +819,13 @@ EXACT_ARITHMETIC static double hardy_z_accurate(double t) {
         for (size_t k = 0; k < length; ++k) {
             const size_t n = block + k;
             const double product = t * heads[n];
-            const double product_tail = fma(t, heads[n], -product) + t * tails[n];
+            const double product_tail = product_error(t, heads[n], product) + t * tails[n];
             const double phase = angle.hi - product;
             const double product_part = angle.hi - phase;
             const double phase_tail = ((angle.hi - (phase + product_part)) + (product_part - product)) + angle.lo - product_tail;
             const double multiple = nearbyint(phase * 0.15915494309189535);
             const double turns = multiple * 6.283185307179586;
-            const double turns_tail = fma(multiple, 6.283185307179586, -turns);
+            const double turns_tail = product_error(multiple, 6.283185307179586, turns);
             const double reduced = (phase - turns) + ((phase_tail - turns_tail) - multiple * 2.4492935982947064e-16);
             const double absolute = fabs(reduced);
             const double reflected = (3.141592653589793 - absolute) + 1.2246467991473532e-16;
