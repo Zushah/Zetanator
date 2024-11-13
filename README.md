@@ -14,22 +14,22 @@ To install and run it, enter these commands in your computer's terminal:
 
 Zetanator is available under the [Mozilla Public License 2.0](https://github.com/Zushah/Zetanator/blob/main/LICENSE.md).
 
-Zetanator has been benchmarked using the executable's timer on Ubuntu 24.04 via [WSL2 6.6.87.2](https://github.com/microsoft/WSL2-Linux-Kernel/tree/linux-msft-wsl-6.6.87.2) on Windows 11 with an [Intel Core i5-14400F](https://www.intel.com/content/www/us/en/products/sku/236777/intel-core-i5-processor-14400f-20m-cache-up-to-4-70-ghz/specifications.html) and GCC 13.3.0. Every row is one direct run with standard output redirected to `/dev/null` so terminal rendering is excluded. Note that WSL host scheduling causes noticeable variation, especially on longer runs.
+Zetanator has been benchmarked using the executable's timer on Ubuntu 24.04 via [WSL2 6.18.58.1](https://github.com/microsoft/WSL2-Linux-Kernel/tree/linux-msft-wsl-6.18.58.1) on Windows 11 with an [Intel Core i5-14400F](https://www.intel.com/content/www/us/en/products/sku/236777/intel-core-i5-processor-14400f-20m-cache-up-to-4-70-ghz/specifications.html) and GCC 13.3.0. Every row is one direct run with standard output redirected to `/dev/null` so terminal rendering is excluded. Note that WSL host scheduling causes noticeable variation, especially on longer runs.
 
 | Command | Zeros | Time | Zeros per second |
 |---|---:|---:|---:|
-| `./zetanate 1000 > /dev/null` | 1,000 | 0.00065141 seconds | 1,535,141 |
-| `./zetanate 5000 > /dev/null` | 5,000 | 0.00319089 seconds | 1,566,960 |
-| `./zetanate 10000 > /dev/null` | 10,000 | 0.00383772 seconds | 2,605,714 |
-| `./zetanate 50000 > /dev/null` | 50,000 | 0.01679052 seconds | 2,977,871 |
-| `./zetanate 100000 > /dev/null` | 100,000 | 0.02832464 seconds | 3,530,495 |
-| `./zetanate 500000 > /dev/null` | 500,000 | 0.13344074 seconds | 3,746,982 |
-| `./zetanate 1000000 > /dev/null` | 1,000,000 | 0.31465429 seconds | 3,178,091 |
-| `./zetanate 5000000 > /dev/null` | 5,000,000 | 2.63503832 seconds | 1,897,506 |
-| `./zetanate 10000000 > /dev/null` | 10,000,000 | 6.91907138 seconds | 1,445,281 |
-| `./zetanate 50000000 > /dev/null` | 50,000,000 | 72.64938625 seconds | 688,237 |
-| `./zetanate 100000000 > /dev/null` | 100,000,000 | 222.42261218 seconds | 449,595 |
-| `./zetanate 500000000 > /dev/null` | 500,000,000 |  |  |
+| `./zetanate 1000 > /dev/null` | 1,000 | 0.00150531 seconds | 664,316 |
+| `./zetanate 5000 > /dev/null` | 5,000 | 0.00407320 seconds | 1,227,535 |
+| `./zetanate 10000 > /dev/null` | 10,000 | 0.00673878 seconds | 1,483,949 |
+| `./zetanate 50000 > /dev/null` | 50,000 | 0.01825658 seconds | 2,738,738 |
+| `./zetanate 100000 > /dev/null` | 100,000 | 0.03230646 seconds | 3,095,356 |
+| `./zetanate 500000 > /dev/null` | 500,000 | 0.14951620 seconds | 3,344,119 |
+| `./zetanate 1000000 > /dev/null` | 1,000,000 | 0.33429275 seconds | 2,991,390 |
+| `./zetanate 5000000 > /dev/null` | 5,000,000 | 2.62355632 seconds | 1,905,810 |
+| `./zetanate 10000000 > /dev/null` | 10,000,000 | 6.74067740 seconds | 1,483,530 |
+| `./zetanate 50000000 > /dev/null` | 50,000,000 | 74.24809461 seconds | 673,418 |
+| `./zetanate 100000000 > /dev/null` | 100,000,000 | 210.58367857 seconds | 474,871 |
+| `./zetanate 500000000 > /dev/null` | 500,000,000 | 2983.80784759 seconds | 167,571 |
 
 Zetanator essentially works by turning the search for special [zeros](https://en.wikipedia.org/wiki/Zero_of_a_function) into a search for places where a wavy curve crosses a horizontal line. Imagine checking whether the curve is above or below that line at a sequence of landmarks. If it is above at one point and below at the next, it must cross somewhere between them. Zetanator then looks more closely between those points to narrow down the crossing. Some stretches hide several crossings close together, so it checks those stretches more carefully and keeps track of how many crossings it expects to find. A mathematical shortcut lets it calculate the curve using a finite sum of waves with a small correction, and the positions of the crossings give the zero heights it prints.
 
