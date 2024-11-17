@@ -1639,7 +1639,7 @@ static GramSample certified_range_anchor(uint64_t skipped) {
     }
     GramSample certified_left = left;
     consecutive = 0;
-    while (consecutive < required) {
+    while (consecutive < required && left.index > 0) {
         GramSample previous = gram_sample_at(left.index - 1);
         while (!good_gram_sample(&previous)) {
             previous = gram_sample_at(previous.index - 1);
@@ -1653,6 +1653,9 @@ static GramSample certified_range_anchor(uint64_t skipped) {
             consecutive = 0;
         }
         left = previous;
+    }
+    if (consecutive == 0) {
+        certified_left = left;
     }
     if (gram_block_has_expected_zeros(&certified_left, &certified_right)) {
         return certified_left;
