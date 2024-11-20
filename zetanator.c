@@ -4,9 +4,13 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1442,6 +1446,18 @@ static int resolve_with_held_blocks(GramLookback *lookback, RootPipeline *pipeli
     return 0;
 }
 
+static volatile sig_atomic_t stop_signal;
+
+static void request_stop(int number) {
+    stop_signal = number;
+}
+
+static void handle_stop_signal(int number) {
+    if (signal(number, request_stop) == SIG_IGN) {
+        (void)signal(number, SIG_IGN);
+    }
+}
+
 static double elapsed_seconds(struct timespec start, struct timespec end) {
     return (double)(end.tv_sec - start.tv_sec) + 1.0e-9 * (double)(end.tv_nsec - start.tv_nsec);
 }
@@ -1692,6 +1708,11 @@ int main(int argc, char **argv) {
         pool_worker_limit = 4;
     }
 #endif
+    handle_stop_signal(SIGINT);
+    handle_stop_signal(SIGTERM);
+#if defined(SIGHUP)
+    handle_stop_signal(SIGHUP);
+#endif
     struct timespec started;
     struct timespec finished;
     timespec_get(&started, TIME_UTC);
@@ -1758,7 +1779,7 @@ int main(int argc, char **argv) {
     root_pipeline.released = root_pipeline.submitted;
     size_t block_extensions = 0;
     double previous_gram = block_left;
-    while (root_pipeline.released < limit) {
+    while (root_pipeline.released < limit && stop_signal == 0) {
         uint64_t remaining = limit - root_pipeline.submitted + GRAM_LOOKAHEAD;
         const size_t gram_count = remaining < gram_capacity ? (size_t)remaining : gram_capacity;
         for (size_t n = 0; n < gram_count; ++n) {
@@ -1791,7 +1812,7 @@ int main(int argc, char **argv) {
         }
         resolve_gram_blocks(block_jobs, job_count);
         size_t next_job = 0;
-        for (size_t sample_index = 0; sample_index < gram_count && root_pipeline.released < limit; ++sample_index) {
+        for (size_t sample_index = 0; sample_index < gram_count && root_pipeline.released < limit && stop_signal == 0; ++sample_index) {
             const double gram = gram_samples[sample_index].point;
             const double gram_z = gram_samples[sample_index].value;
             const int64_t current_index = gram_samples[sample_index].index;
@@ -1867,9 +1888,14 @@ int main(int argc, char **argv) {
             block_extensions = 0;
         }
     }
-    finish_root_pipeline(&root_pipeline);
-    if (root_pipeline.emitted != wanted) {
-        die("range accounting produced the wrong number of zeros");
+    const int stopped = root_pipeline.released < limit;
+    if (stopped) {
+        complete_root_batch(&root_pipeline);
+    } else {
+        finish_root_pipeline(&root_pipeline);
+        if (root_pipeline.emitted != wanted) {
+            die("range accounting produced the wrong number of zeros");
+        }
     }
     flush_output();
     if (fflush(stdout) == EOF) {
@@ -1877,6 +1903,10 @@ int main(int argc, char **argv) {
     }
     timespec_get(&finished, TIME_UTC);
     const double seconds = elapsed_seconds(started, finished);
+    if (stopped) {
+        const uint64_t last = start + root_pipeline.emitted;
+        fprintf(stderr, "Stopped early after zero %" PRIu64 ". To continue, append the output of: %s %" PRIu64 " %" PRIu64 "\n", last, argv[0], last, end);
+    }
     fprintf(stderr, "Computed %" PRIu64 " zeros in %.8f seconds (%.0f zeros per second).\n", root_pipeline.emitted, seconds, (double)root_pipeline.emitted / seconds);
 #if !defined(_WIN32)
     destroy_worker_pool();
@@ -1895,5 +1925,5 @@ int main(int argc, char **argv) {
     free(inv_sqrt_terms);
     free(log_term_tails);
     free(log_terms);
-    return EXIT_SUCCESS;
+    return stopped ? 128 + (int)stop_signal : EXIT_SUCCESS;
 }
