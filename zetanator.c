@@ -114,6 +114,8 @@ typedef struct {
     uint64_t last_output_index;
     uint64_t released;
     uint64_t dispatch_at;
+    double check_height;
+    uint64_t below_check;
 #if !defined(_WIN32)
     size_t running;
     int has_running;
@@ -1054,6 +1056,9 @@ static void emit_root_batch(RootPipeline *pipeline, size_t index) {
     RootBatch *batch = &pipeline->batches[index];
     for (size_t n = 0; n < batch->count; ++n) {
         const uint64_t root_index = ++pipeline->next_root_index;
+        if (batch->roots[n] < pipeline->check_height) {
+            ++pipeline->below_check;
+        }
         if (root_index >= pipeline->first_output_index && root_index <= pipeline->last_output_index) {
             print_root(root_index, batch->roots[n]);
             ++pipeline->emitted;
@@ -1679,7 +1684,7 @@ static GramSample certified_range_anchor(uint64_t skipped) {
     if (gram_block_has_expected_zeros(&left, &right)) {
         return left;
     }
-    die("could not certify the requested range anchor");
+    die("could not certify the zero count near a requested index");
     return left;
 }
 
@@ -1763,7 +1768,10 @@ int main(int argc, char **argv) {
         root_pipeline.next_root_index = anchor_count;
         (void)theta_and_derivative(block_left, &previous_derivative);
     }
-    const uint64_t limit = end - anchor_count;
+    const GramSample end_anchor = certified_range_anchor(end);
+    root_pipeline.check_height = end_anchor.point;
+    root_pipeline.below_check = anchor_count;
+    const uint64_t limit = end + 1 - anchor_count;
     const size_t gram_capacity = limit + GRAM_LOOKAHEAD < GRAM_BATCH_CAPACITY ? (size_t)limit + GRAM_LOOKAHEAD : GRAM_BATCH_CAPACITY;
     GramSample *gram_samples = malloc(gram_capacity * sizeof(*gram_samples));
     GramBlockJob *block_jobs = calloc(gram_capacity, sizeof(*block_jobs));
@@ -1896,6 +1904,10 @@ int main(int argc, char **argv) {
         if (root_pipeline.emitted != wanted) {
             die("range accounting produced the wrong number of zeros");
         }
+        if (root_pipeline.below_check != (uint64_t)(end_anchor.index + 1)) {
+            fprintf(stderr, "zetanate: found %" PRIu64 " zeros below Gram point %" PRId64 " instead of %" PRId64 "\n", root_pipeline.below_check, end_anchor.index, end_anchor.index + 1);
+            die("the zero count at the end of the range is wrong, so the printed list is not reliable");
+        }
     }
     flush_output();
     if (fflush(stdout) == EOF) {
@@ -1905,7 +1917,11 @@ int main(int argc, char **argv) {
     const double seconds = elapsed_seconds(started, finished);
     if (stopped) {
         const uint64_t last = start + root_pipeline.emitted;
-        fprintf(stderr, "Stopped early after zero %" PRIu64 ". To continue, append the output of: %s %" PRIu64 " %" PRIu64 "\n", last, argv[0], last, end);
+        if (last < end) {
+            fprintf(stderr, "Stopped early after zero %" PRIu64 ". To continue, append the output of: %s %" PRIu64 " %" PRIu64 "\n", last, argv[0], last, end);
+        } else {
+            fprintf(stderr, "Stopped before the final count check.\n");
+        }
     }
     fprintf(stderr, "Computed %" PRIu64 " zeros in %.8f seconds (%.0f zeros per second).\n", root_pipeline.emitted, seconds, (double)root_pipeline.emitted / seconds);
 #if !defined(_WIN32)
